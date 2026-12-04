@@ -1,8 +1,7 @@
 """Shared message model and encoders for Networks-Project.
 
-Protocol A is JSON. Protocol B is a small, percent-escaped text format.
-Both carry the same Message fields so the server and clients can switch
-protocols without changing the meaning of a chat message.
+Protocol A is JSON. Protocol B is a percent-escaped text format.
+Both protocols carry the same Message fields.
 """
 
 from __future__ import annotations
@@ -20,6 +19,8 @@ PROTOCOL_VERSION = 1
 SUPPORTED_TYPES = {"message", "ack", "sync_request", "error"}
 JSON_PROTOCOL = "json"
 CUSTOM_PROTOCOL = "custom"
+SUPPORTED_PROTOCOLS = (JSON_PROTOCOL, CUSTOM_PROTOCOL)
+
 _CUSTOM_PREFIX = "P1"
 _CUSTOM_FIELD_COUNT = 10
 
@@ -29,8 +30,10 @@ class ProtocolError(ValueError):
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(
-        "+00:00", "Z"
+    return (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
     )
 
 
@@ -38,8 +41,8 @@ def _utc_now() -> str:
 class Message:
     """One application-layer message shared by clients and the server.
 
-    ``message_id`` is generated once. A client must reuse it if it retries a
-    send, which lets the server recognize duplicate deliveries.
+    A sender should reuse message_id when retrying a send. The receiver can
+    use that ID to recognize duplicate deliveries.
     """
 
     type: str
@@ -52,9 +55,12 @@ class Message:
     after_id: str = ""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.type, str):
+            raise ProtocolError("type must be a string")
         if self.type not in SUPPORTED_TYPES:
             raise ProtocolError(f"Unsupported message type: {self.type!r}")
-        for name in (
+
+        string_fields = (
             "sender",
             "message_id",
             "recipient",
@@ -62,9 +68,11 @@ class Message:
             "timestamp",
             "ack_for",
             "after_id",
-        ):
+        )
+        for name in string_fields:
             if not isinstance(getattr(self, name), str):
                 raise ProtocolError(f"{name} must be a string")
+
         if not self.message_id:
             raise ProtocolError("message_id cannot be empty")
         if self.type == "ack" and not self.ack_for:
@@ -88,6 +96,9 @@ _MESSAGE_FIELDS = _JSON_FIELDS[1:]
 
 
 def _message_values(message: Message) -> dict[str, str | int]:
+    if not isinstance(message, Message):
+        raise ProtocolError("message must be a Message instance")
+
     return {
         "version": PROTOCOL_VERSION,
         "type": message.type,
@@ -106,42 +117,73 @@ def _message_from_values(values: dict[str, Any]) -> Message:
         missing = sorted(set(_JSON_FIELDS) - set(values))
         extra = sorted(set(values) - set(_JSON_FIELDS))
         raise ProtocolError(f"Wrong fields (missing={missing}, extra={extra})")
+
     version = values["version"]
-    if isinstance(version, bool) or version != PROTOCOL_VERSION:
+    if type(version) is not int or version != PROTOCOL_VERSION:
         raise ProtocolError(f"Unsupported protocol version: {version!r}")
+
     for name in _MESSAGE_FIELDS:
         if not isinstance(values[name], str):
             raise ProtocolError(f"{name} must be a string")
-    return Message(**{name: values[name] for name in _MESSAGE_FIELDS})
+
+    try:
+        return Message(**{name: values[name] for name in _MESSAGE_FIELDS})
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError(str(exc)) from exc
 
 
 def encode_json(message: Message) -> str:
-    """Encode one message as Protocol A (a JSON object)."""
+    """Encode one message as Protocol A, a JSON object."""
 
-    return json.dumps(_message_values(message), ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(
+        _message_values(message),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _reject_duplicate_json_fields(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ProtocolError(f"Duplicate JSON field: {key!r}")
+        result[key] = value
+    return result
 
 
 def decode_json(payload: str) -> Message:
     """Decode one Protocol A JSON payload."""
 
+    if not isinstance(payload, str):
+        raise ProtocolError("JSON payload must be text")
+
     try:
-        values = json.loads(payload)
-    except (TypeError, json.JSONDecodeError) as exc:
+        values = json.loads(
+            payload,
+            object_pairs_hook=_reject_duplicate_json_fields,
+        )
+    except ProtocolError:
+        raise
+    except (json.JSONDecodeError, TypeError) as exc:
         raise ProtocolError("Invalid JSON payload") from exc
+
     if not isinstance(values, dict):
         raise ProtocolError("A JSON message must be an object")
+
     return _message_from_values(values)
 
 
 def _escape(value: str) -> str:
-    # Encoding every reserved character means | and line breaks cannot be
-    # confused with the custom protocol's field separators or TCP framing.
+    # Escaping reserved characters keeps separators and newlines inside fields.
     return quote(value, safe="", encoding="utf-8", errors="strict")
 
 
 def _unescape(value: str) -> str:
     if re.search(r"%(?![0-9A-Fa-f]{2})", value):
         raise ProtocolError("Invalid percent escape in custom payload")
+
     try:
         return unquote_to_bytes(value).decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
@@ -149,23 +191,28 @@ def _unescape(value: str) -> str:
 
 
 def encode_custom(message: Message) -> str:
-    """Encode one message as Protocol B, a percent-escaped pipe format.
+    """Encode one Protocol B percent-escaped pipe-format message.
 
-    Layout: P1|1|type|message_id|ack_for|after_id|sender|recipient|timestamp|text
+    Layout:
+    P1|version|type|message_id|ack_for|after_id|sender|recipient|timestamp|text
     """
 
+    message_values = _message_values(message)
     values = (
         str(PROTOCOL_VERSION),
-        message.type,
-        message.message_id,
-        message.ack_for,
-        message.after_id,
-        message.sender,
-        message.recipient,
-        message.timestamp,
-        message.text,
+        message_values["type"],
+        message_values["message_id"],
+        message_values["ack_for"],
+        message_values["after_id"],
+        message_values["sender"],
+        message_values["recipient"],
+        message_values["timestamp"],
+        message_values["text"],
     )
-    return _CUSTOM_PREFIX + "|" + "|".join(_escape(value) for value in values)
+
+    return _CUSTOM_PREFIX + "|" + "|".join(
+        _escape(str(value)) for value in values
+    )
 
 
 def decode_custom(payload: str) -> Message:
@@ -173,20 +220,23 @@ def decode_custom(payload: str) -> Message:
 
     if not isinstance(payload, str):
         raise ProtocolError("Custom payload must be text")
+
     parts = payload.split("|", _CUSTOM_FIELD_COUNT - 1)
     if len(parts) != _CUSTOM_FIELD_COUNT or parts[0] != _CUSTOM_PREFIX:
         raise ProtocolError("Malformed custom payload")
+
     values = [_unescape(part) for part in parts[1:]]
     if values[0] != str(PROTOCOL_VERSION):
         raise ProtocolError(f"Unsupported custom protocol version: {values[0]!r}")
-    names = _MESSAGE_FIELDS
+
+    message_values = dict(zip(_MESSAGE_FIELDS, values[1:], strict=True))
     return _message_from_values(
-        {"version": PROTOCOL_VERSION, **dict(zip(names, values[1:], strict=True))}
+        {"version": PROTOCOL_VERSION, **message_values}
     )
 
 
 def encode(message: Message, protocol: str) -> str:
-    """Encode using ``json`` or ``custom``."""
+    """Encode a message using ``json`` or ``custom``."""
 
     if protocol == JSON_PROTOCOL:
         return encode_json(message)
@@ -196,7 +246,7 @@ def encode(message: Message, protocol: str) -> str:
 
 
 def decode(payload: str, protocol: str) -> Message:
-    """Decode using ``json`` or ``custom``."""
+    """Decode a payload using ``json`` or ``custom``."""
 
     if protocol == JSON_PROTOCOL:
         return decode_json(payload)
