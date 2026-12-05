@@ -1,0 +1,7 @@
+table_rows,indexes,avg_query_ms
+1000,index,0.106
+1000,no index,0.21
+10000,index,0.479
+10000,no index,1.524
+100000,index,11.498
+100000,no index,22.834
