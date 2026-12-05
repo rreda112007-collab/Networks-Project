@@ -1,0 +1,5 @@
+journal,commit,messages,msgs_per_sec
+DELETE,per-message,2000,156
+DELETE,batched,2000,118150
+WAL,per-message,2000,652
+WAL,batched,2000,168930
