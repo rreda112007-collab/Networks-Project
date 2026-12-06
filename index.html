@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat</title>
+<style>
+  body { font-family: Arial, sans-serif; margin: 0; background: #eee; }
+  #login, #chat { max-width: 500px; margin: 0 auto; background: white; min-height: 100vh; }
+  #login { padding: 20px; box-sizing: border-box; }
+  #login input, #login button, #login select { width: 100%; padding: 12px; margin: 6px 0; font-size: 16px; box-sizing: border-box; }
+  #chat { display: none; flex-direction: column; height: 100vh; }
+  #status { background: #333; color: white; padding: 6px; font-size: 13px; text-align: center; }
+  #tabs { display: flex; overflow-x: auto; background: #ddd; }
+  #tabs button { padding: 10px 14px; border: none; background: #ddd; font-size: 15px; white-space: nowrap; }
+  #tabs button.active { background: #4a90e2; color: white; }
+  #tools { padding: 4px 6px; background: #f0f0f0; }
+  #tools button { width: 100%; padding: 6px; font-size: 13px; }
+  #log { flex: 1; overflow-y: auto; padding: 10px; background: #f7f7f7; }
+  .msg { max-width: 75%; padding: 8px 10px; margin: 6px 0; border-radius: 10px; background: white; word-wrap: break-word; }
+  .msg.mine { background: #c8e6ff; margin-left: auto; }
+  .info { font-size: 11px; color: #666; }
+  .hint { color: #888; text-align: center; margin-top: 30px; }
+  #bar { display: flex; padding: 6px; background: #ddd; }
+  #bar input { flex: 1; padding: 10px; font-size: 16px; min-width: 0; }
+  #bar button { padding: 10px 14px; font-size: 16px; }
+  .error { color: red; }
+</style>
+</head>
+<body>
+
+<div id="login">
+  <h2>Messaging App</h2>
+  <input id="username" placeholder="Username" autocapitalize="none">
+  <select id="protocol">
+    <option value="json">Protocol A: JSON</option>
+    <option value="custom">Protocol B: Custom pipe format</option>
+  </select>
+  <button onclick="start()">Join</button>
+  <p id="error" class="error"></p>
+</div>
+
+<div id="chat">
+  <div id="status">Connecting...</div>
+  <div id="tabs"></div>
+  <div id="tools">
+    <button onclick="newChat()">+ Chat with someone by username</button>
+  </div>
+  <div id="log"></div>
+  <div id="bar">
+    <input id="text" placeholder="Type a message..." onkeydown="if(event.key==='Enter') sendMessage()">
+    <button onclick="sendMessage()">Send</button>
+  </div>
+</div>
+
+<script>
+var SERVER_PORT = 8080;
+
+var ws = null;
+var me = "";
+var protocol = "json";
+var wantConnection = false;
+var listTimer = null;
+
+var current = "";
+var messages = {};
+var order = [];
+var pending = [];
+var sentTimes = {};
+var latencies = [];
+var lastId = "";
+var unread = {};
+
+var onlineUsers = [];
+var extraChats = {};
+
+function newId() {
+  var bytes = new Uint8Array(16);
+  if (window.crypto && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (var i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  var hex = "";
+  for (var j = 0; j < 16; j++) {
+    hex += (bytes[j] < 16 ? "0" : "") + bytes[j].toString(16);
+  }
+  return hex.substr(0, 8) + "-" + hex.substr(8, 4) + "-" + hex.substr(12, 4) +
+         "-" + hex.substr(16, 4) + "-" + hex.substr(20, 12);
+}
+
+function makeMsg(type, extra) {
+  var m = {
+    version: 1,
+    type: type,
+    message_id: newId(),
+    ack_for: "",
+    after_id: "",
+    sender: me,
+    recipient: "",
+    timestamp: new Date().toISOString(),
+    text: ""
+  };
+  for (var key in extra) m[key] = extra[key];
+  return m;
+}
+
+function escapeValue(value) {
+  return encodeURIComponent(String(value)).replace(/[!'()*]/g, function (c) {
+    return "%" + c.charCodeAt(0).toString(16).toUpperCase();
+  });
+}
+
+function encodeWire(m) {
+  if (protocol === "json") {
+    return JSON.stringify(m);
+  }
+  var values = [1, m.type, m.message_id, m.ack_for, m.after_id,
+                m.sender, m.recipient, m.timestamp, m.text];
+  return "P1|" + values.map(escapeValue).join("|");
+}
+
+function decodeWire(raw) {
+  try {
+    if (protocol === "json") {
+      return JSON.parse(raw);
+    }
+    var parts = raw.split("|");
+    if (parts.length !== 10 || parts[0] !== "P1") return null;
+    var v = parts.slice(1).map(decodeURIComponent);
+    return { version: parseInt(v[0]), type: v[1], message_id: v[2], ack_for: v[3],
+             after_id: v[4], sender: v[5], recipient: v[6], timestamp: v[7], text: v[8] };
+  } catch (e) {
+    return null;
+  }
+}
+
+function sendWire(m) {
+  if (ws && ws.readyState === 1) ws.send(encodeWire(m));
+}
+
+function serverHost() {
+  return (location.hostname === "" ? "localhost" : location.hostname) + ":" + SERVER_PORT;
+}
+
+function start() {
+  me = document.getElementById("username").value.trim();
+  protocol = document.getElementById("protocol").value;
+  if (me === "") {
+    document.getElementById("error").textContent = "Enter a username";
+    return;
+  }
+  if (me.indexOf("g_") === 0) {
+    document.getElementById("error").textContent = "Usernames cannot start with g_";
+    return;
+  }
+  wantConnection = true;
+  document.getElementById("login").style.display = "none";
+  document.getElementById("chat").style.display = "flex";
+  openSocket();
+}
+
+function openSocket() {
+  var mySocket = new WebSocket("ws://" + serverHost() + "/ws?user=" +
+                               encodeURIComponent(me) + "&protocol=" + protocol);
+  ws = mySocket;
+
+  mySocket.onopen = function () {
+    updateStatus();
+    sendWire(makeMsg("sync_request", { after_id: lastId }));
+    for (var i = 0; i < pending.length; i++) sendWire(pending[i]);
+    loadUsers();
+    if (listTimer === null) listTimer = setInterval(loadUsers, 3000);
+  };
+
+  mySocket.onmessage = function (event) {
+    var m = decodeWire(event.data);
+    if (m !== null) handle(m);
+  };
+
+  mySocket.onclose = function () {
+    if (mySocket !== ws || !wantConnection) return;
+    document.getElementById("status").textContent = "Disconnected - reconnecting...";
+    setTimeout(openSocket, 2000);
+  };
+}
+
+function handle(m) {
+  if (m.type === "message") {
+    if (messages[m.message_id] === undefined) {
+      messages[m.message_id] = { id: m.message_id, from: m.sender, to: m.recipient,
+                                 text: m.text, time: m.timestamp, sent: true };
+      order.push(m.message_id);
+      if (m.sender !== me) {
+        var key = chatKeyOf(messages[m.message_id]);
+        if (key !== current) unread[key] = (unread[key] || 0) + 1;
+      }
+    } else {
+      messages[m.message_id].time = m.timestamp;
+      messages[m.message_id].sent = true;
+    }
+    lastId = m.message_id;
+    drawTabs();
+  }
+  else if (m.type === "ack") {
+    pending = pending.filter(function (p) { return p.message_id !== m.ack_for; });
+    if (messages[m.ack_for]) messages[m.ack_for].sent = true;
+    if (sentTimes[m.ack_for]) {
+      latencies.push(Date.now() - sentTimes[m.ack_for]);
+      delete sentTimes[m.ack_for];
+      updateStatus();
+    }
+    drawLog();
+  }
+  else if (m.type === "error") {
+    document.getElementById("status").textContent = "Server: " + m.text;
+    setTimeout(updateStatus, 4000);
+  }
+}
+
+function updateStatus() {
+  var text = "Connected as " + me + " (" + protocol + ")";
+  if (latencies.length > 0) {
+    var total = 0;
+    for (var i = 0; i < latencies.length; i++) total += latencies[i];
+    text += " | avg ACK: " + Math.round(total / latencies.length) + " ms (" + latencies.length + " msgs)";
+  }
+  document.getElementById("status").textContent = text;
+}
+
+function loadUsers() {
+  fetch("http://" + serverHost() + "/metrics")
+  .then(function (r) { return r.json(); })
+  .then(function (data) {
+    onlineUsers = data.online_users || [];
+    drawTabs();
+  })
+  .catch(function () {});
+}
+
+function newChat() {
+  var name = prompt("Username to chat with (exactly as they typed it):");
+  if (!name || name.trim() === "") return;
+  name = name.trim();
+  if (name === me) return;
+  extraChats[name] = true;
+  current = name;
+  drawTabs();
+}
+
+function sendMessage() {
+  var box = document.getElementById("text");
+  var text = box.value.trim();
+  if (text === "" || current === "") return;
+
+  var m = makeMsg("message", { recipient: current, text: text });
+  messages[m.message_id] = { id: m.message_id, from: me, to: current, text: text,
+                             time: m.timestamp, sent: false };
+  order.push(m.message_id);
+  pending.push(m);
+  sentTimes[m.message_id] = Date.now();
+  sendWire(m);
+  box.value = "";
+  drawLog();
+}
+
+function chatKeyOf(m) {
+  if (m.to.indexOf("g_") === 0) return m.to;
+  return (m.from === me) ? m.to : m.from;
+}
+
+function drawTabs() {
+  var tabs = document.getElementById("tabs");
+  tabs.innerHTML = "";
+
+  var keys = [];
+  function add(key) {
+    if (key !== me && key !== "" && keys.indexOf(key) === -1) keys.push(key);
+  }
+  for (var i = 0; i < onlineUsers.length; i++) add(onlineUsers[i]);
+  for (var j = 0; j < order.length; j++) add(chatKeyOf(messages[order[j]]));
+  for (var name in extraChats) add(name);
+
+  if (current === "" && keys.length > 0) current = keys[0];
+
+  keys.forEach(function (key) {
+    var b = document.createElement("button");
+    var label = (key.indexOf("g_") === 0) ? "# " + key
+              : (onlineUsers.indexOf(key) !== -1 ? "● " : "○ ") + key;
+    var count = unread[key] || 0;
+    b.textContent = label + (count > 0 ? " (" + count + ")" : "");
+    if (key === current) b.className = "active";
+    b.onclick = function () { current = key; unread[key] = 0; drawTabs(); };
+    tabs.appendChild(b);
+  });
+  if (unread[current]) unread[current] = 0;
+  drawLog();
+}
+
+function showTime(iso) {
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function drawLog() {
+  var log = document.getElementById("log");
+  log.innerHTML = "";
+  var shown = 0;
+  for (var i = 0; i < order.length; i++) {
+    var m = messages[order[i]];
+    if (chatKeyOf(m) !== current) continue;
+    shown++;
+
+    var div = document.createElement("div");
+    div.className = "msg" + (m.from === me ? " mine" : "");
+    var info = document.createElement("div");
+    info.className = "info";
+    var mark = (m.from === me) ? (m.sent ? " ✓" : " ⏳") : "";
+    info.textContent = m.from + " " + showTime(m.time) + mark;
+    var body = document.createElement("div");
+    body.textContent = m.text;
+    div.appendChild(info);
+    div.appendChild(body);
+    log.appendChild(div);
+  }
+  if (shown === 0) {
+    var hint = document.createElement("div");
+    hint.className = "hint";
+    hint.textContent = (current === "") ? "Waiting for other users. Or press + Chat with someone."
+                                        : "No messages yet. Say hi!";
+    log.appendChild(hint);
+  }
+  log.scrollTop = log.scrollHeight;
+}
+</script>
+</body>
+</html>
