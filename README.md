@@ -2,6 +2,8 @@
 
 Real-time client-server messaging system for CSEN 503.
 
+See [the design and performance report](CSEN503_Messaging_Project_Report.pdf) for the protocol design, selected features, and benchmark results.
+
 ## Run it on the laptop
 
 Open two PowerShell/Terminal windows in this folder. Keep both open.
