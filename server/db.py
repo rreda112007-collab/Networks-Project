@@ -12,6 +12,7 @@ Design choices (be ready to explain these in the oral defense):
   * Passwords: scrypt + random per-user salt, never stored in plaintext.
   * All SQL is parameterized (no string-built queries from user input).
 """
+import dataclasses
 import hashlib
 import hmac
 import os
@@ -64,8 +65,15 @@ CREATE INDEX IF NOT EXISTS idx_deliv_pending ON deliveries(recipient, status);
 
 
 def utc_now() -> str:
-    """ISO 8601 UTC ending in Z, as required by PROTOCOLS.md."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    """ISO 8601 UTC with milliseconds, ending in Z (same format as protocols.py)."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _as_dict(msg) -> dict:
+    """Accept either a protocols.Message object or a plain dict."""
+    if dataclasses.is_dataclass(msg) and not isinstance(msg, type):
+        return dataclasses.asdict(msg)
+    return dict(msg)
 
 
 @contextmanager
@@ -98,7 +106,8 @@ def _hash(password: str, salt: bytes) -> bytes:
 
 def register_user(username: str, password: str) -> bool:
     """True if created, False if the name is invalid or already taken."""
-    if not username or not password or username.startswith(GROUP_PREFIX):
+    # "server" is the reserved sender name in PROTOCOLS.md; g_ is reserved for group ids
+    if not username or not password or username.startswith(GROUP_PREFIX) or username.lower() == "server":
         return False
     salt = os.urandom(16)
     try:
@@ -187,8 +196,16 @@ def store_message(msg: dict):
     Returns the stored message dict (with authoritative `timestamp`, `seq`,
     `recipient_type`, and `recipients` = who should receive it) if NEW,
     or None if `message_id` was already stored (duplicate).
-    Raises ValueError if sender is not a member of the target group.
+    Raises ValueError if the type is not "message" (acks, sync_requests and
+    errors are never stored), the recipient is empty, or the sender is not a
+    member of the target group.
     """
+    msg = _as_dict(msg)
+    if msg.get("type", "message") != "message":
+        raise ValueError("only messages of type 'message' are stored")
+    if not msg.get("recipient"):
+        raise ValueError("a message needs a recipient")
+    msg.setdefault("text", "")
     with get_conn() as c:
         is_grp = c.execute("SELECT 1 FROM chat_groups WHERE group_id=?", (msg["recipient"],)).fetchone()
         if is_grp:
@@ -215,7 +232,7 @@ def store_message(msg: dict):
             "INSERT INTO deliveries(message_id, recipient, status) VALUES (?,?, 'pending')",
             [(msg["message_id"], r) for r in recipients],
         )
-    return {**msg, "seq": seq, "timestamp": ts, "recipient_type": rtype, "recipients": recipients}
+    return {**msg, "type": "message", "seq": seq, "timestamp": ts, "recipient_type": rtype, "recipients": recipients}
 
 
 def get_message(message_id: str):
@@ -255,6 +272,22 @@ def get_missed(user: str, after_id: str = ""):
             (after_seq, user, user, user),
         )
         return [dict(r) for r in rows]
+
+
+def sync_for_user(user: str, after_id: str = ""):
+    """
+    Handle a sync_request: return everything after `after_id` AND mark this
+    user's pending deliveries for those messages as delivered, so the same
+    message is never sent again by the offline queue (no duplication).
+    """
+    missed = get_missed(user, after_id)
+    with get_conn() as c:
+        c.executemany(
+            "UPDATE deliveries SET status='delivered', delivered_at=? "
+            "WHERE message_id=? AND recipient=? AND status='pending'",
+            [(utc_now(), m["message_id"], user) for m in missed],
+        )
+    return missed
 
 
 # ------------------------------------------------------ delivery tracking
