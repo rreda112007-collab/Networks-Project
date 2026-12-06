@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 import os
 import sys
 
@@ -12,10 +13,35 @@ HOST = "localhost"
 PORT = 8080
 
 
-async def open_socket(name, protocol):
+async def request_json(path, value):
+    reader, writer = await asyncio.open_connection(HOST, PORT)
+    body = json.dumps(value).encode("utf-8")
+    request = f"POST {path} HTTP/1.1\r\nHost: {HOST}\r\n"
+    request += "Content-Type: application/json\r\n"
+    request += f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+    writer.write(request.encode() + body)
+    await writer.drain()
+    response = await reader.read()
+    writer.close()
+    await writer.wait_closed()
+    head, payload = response.split(b"\r\n\r\n", 1)
+    status = int(head.split(b" ", 2)[1])
+    return status, json.loads(payload.decode("utf-8"))
+
+
+async def register(name):
+    password = "test-" + name
+    status, data = await request_json("/register", {"username": name, "password": password})
+    if status == 409:
+        status, data = await request_json("/login", {"username": name, "password": password})
+    assert status == 200, data
+    return data["token"]
+
+
+async def open_socket(name, protocol, token):
     reader, writer = await asyncio.open_connection(HOST, PORT)
     key = base64.b64encode(os.urandom(16)).decode()
-    request = "GET /ws?user=" + name + "&protocol=" + protocol + " HTTP/1.1\r\nHost: localhost\r\n"
+    request = "GET /ws?user=" + name + "&protocol=" + protocol + "&token=" + token + " HTTP/1.1\r\nHost: localhost\r\n"
     request += "Upgrade: websocket\r\nConnection: Upgrade\r\n"
     request += "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
     writer.write(request.encode())
@@ -71,9 +97,12 @@ async def main():
     adam_name = "adam" + tag
     sara_name = "sara" + tag
     omar_name = "omar" + tag
-    adam = await open_socket(adam_name, "json")
-    sara = await open_socket(sara_name, "custom")
-    omar = await open_socket(omar_name, "json")
+    adam_token = await register(adam_name)
+    sara_token = await register(sara_name)
+    omar_token = await register(omar_name)
+    adam = await open_socket(adam_name, "json", adam_token)
+    sara = await open_socket(sara_name, "custom", sara_token)
+    omar = await open_socket(omar_name, "json", omar_token)
     assert '"active_connections":3' in (await get_metrics()).replace(" ", "")
     print("test 1 passed: 3 clients connected")
 
@@ -104,7 +133,7 @@ async def main():
     second = make(adam_name, omar_name, "are you there", "a2-" + tag)
     await send(adam[1], second, "json")
     await receive(adam[0], "json")
-    omar = await open_socket(omar_name, "json")
+    omar = await open_socket(omar_name, "json", omar_token)
     await send(omar[1], Message(type="sync_request", sender=omar_name), "json")
     got = await receive(omar[0], "json")
     assert got.text == "are you there"

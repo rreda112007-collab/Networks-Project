@@ -9,6 +9,8 @@
   #login, #chat { max-width: 500px; margin: 0 auto; background: white; min-height: 100vh; }
   #login { padding: 20px; box-sizing: border-box; }
   #login input, #login button, #login select { width: 100%; padding: 12px; margin: 6px 0; font-size: 16px; box-sizing: border-box; }
+  #login .auth-actions { display: flex; gap: 8px; }
+  #login .auth-actions button { flex: 1; }
   #chat { display: none; flex-direction: column; height: 100vh; }
   #status { background: #333; color: white; padding: 6px; font-size: 13px; text-align: center; }
   #tabs { display: flex; overflow-x: auto; background: #ddd; }
@@ -32,12 +34,17 @@
 <div id="login">
   <h2>Messaging App</h2>
   <input id="username" placeholder="Username" autocapitalize="none">
+  <input id="password" type="password" placeholder="Password" autocomplete="current-password">
   <select id="protocol">
     <option value="json">Protocol A: JSON</option>
     <option value="custom">Protocol B: Custom pipe format</option>
   </select>
-  <button onclick="start()">Join</button>
+  <div class="auth-actions">
+    <button onclick="authenticate('register')">Create account</button>
+    <button onclick="authenticate('login')">Log in</button>
+  </div>
   <p id="error" class="error"></p>
+  <p>First time here? Create an account. Later, log in with the same username and password.</p>
 </div>
 
 <div id="chat">
@@ -45,6 +52,8 @@
   <div id="tabs"></div>
   <div id="tools">
     <button onclick="newChat()">+ Chat with someone by username</button>
+    <button onclick="createGroup()">+ Create a group chat</button>
+    <button onclick="addGroupMember()">+ Add a person to the selected group</button>
   </div>
   <div id="log"></div>
   <div id="bar">
@@ -58,6 +67,7 @@ var SERVER_PORT = 8080;
 
 var ws = null;
 var me = "";
+var token = "";
 var protocol = "json";
 var wantConnection = false;
 var listTimer = null;
@@ -73,6 +83,8 @@ var unread = {};
 
 var onlineUsers = [];
 var extraChats = {};
+var groupList = [];
+var groupNames = {};
 
 function newId() {
   var bytes = new Uint8Array(16);
@@ -145,15 +157,43 @@ function serverHost() {
   return (location.hostname === "" ? "localhost" : location.hostname) + ":" + SERVER_PORT;
 }
 
-function start() {
+async function apiRequest(path, method, body) {
+  var headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (token !== "") headers.Authorization = "Bearer " + token;
+  var response = await fetch("http://" + serverHost() + path, {
+    method: method,
+    headers: headers,
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  var data = {};
+  try { data = await response.json(); } catch (e) {}
+  if (!response.ok) throw new Error(data.error || ("Request failed (" + response.status + ")"));
+  return data;
+}
+
+async function authenticate(action) {
   me = document.getElementById("username").value.trim();
+  var password = document.getElementById("password").value;
   protocol = document.getElementById("protocol").value;
-  if (me === "") {
-    document.getElementById("error").textContent = "Enter a username";
+  var errorBox = document.getElementById("error");
+  errorBox.textContent = "";
+  if (me === "" || password === "") {
+    errorBox.textContent = "Enter both a username and password";
     return;
   }
   if (me.indexOf("g_") === 0) {
-    document.getElementById("error").textContent = "Usernames cannot start with g_";
+    errorBox.textContent = "Usernames cannot start with g_";
+    return;
+  }
+  try {
+    var result = await apiRequest(action === "register" ? "/register" : "/login", "POST", {
+      username: me,
+      password: password
+    });
+    token = result.token;
+  } catch (error) {
+    errorBox.textContent = error.message;
     return;
   }
   wantConnection = true;
@@ -164,7 +204,8 @@ function start() {
 
 function openSocket() {
   var mySocket = new WebSocket("ws://" + serverHost() + "/ws?user=" +
-                               encodeURIComponent(me) + "&protocol=" + protocol);
+                               encodeURIComponent(me) + "&protocol=" + protocol +
+                               "&token=" + encodeURIComponent(token));
   ws = mySocket;
 
   mySocket.onopen = function () {
@@ -172,7 +213,8 @@ function openSocket() {
     sendWire(makeMsg("sync_request", { after_id: lastId }));
     for (var i = 0; i < pending.length; i++) sendWire(pending[i]);
     loadUsers();
-    if (listTimer === null) listTimer = setInterval(loadUsers, 3000);
+    loadGroups();
+    if (listTimer === null) listTimer = setInterval(function () { loadUsers(); loadGroups(); }, 3000);
   };
 
   mySocket.onmessage = function (event) {
@@ -240,6 +282,20 @@ function loadUsers() {
   .catch(function () {});
 }
 
+async function loadGroups() {
+  try {
+    var data = await apiRequest("/groups", "GET");
+    groupList = data.groups || [];
+    groupNames = {};
+    for (var i = 0; i < groupList.length; i++) {
+      groupNames[groupList[i].group_id] = groupList[i].name;
+    }
+    drawTabs();
+  } catch (error) {
+    // A brief network interruption is handled by the socket reconnecting.
+  }
+}
+
 function newChat() {
   var name = prompt("Username to chat with (exactly as they typed it):");
   if (!name || name.trim() === "") return;
@@ -248,6 +304,53 @@ function newChat() {
   extraChats[name] = true;
   current = name;
   drawTabs();
+}
+
+async function createGroup() {
+  var name = prompt("What should this group be called?");
+  if (!name || name.trim() === "") return;
+  var memberText = prompt("Enter the other members' registered usernames, separated by commas. You are added automatically.", "");
+  if (memberText === null) return;
+  try {
+    var result = await apiRequest("/groups", "POST", { name: name.trim() });
+    var group = result.group;
+    extraChats[group.group_id] = true;
+    current = group.group_id;
+    var names = memberText.split(",").map(function (value) { return value.trim(); })
+                           .filter(function (value) { return value !== "" && value !== me; });
+    var failed = [];
+    for (var i = 0; i < names.length; i++) {
+      try {
+        await apiRequest("/groups/members", "POST", { group_id: group.group_id, username: names[i] });
+      } catch (error) {
+        failed.push(names[i] + " (" + error.message + ")");
+      }
+    }
+    await loadGroups();
+    current = group.group_id;
+    drawTabs();
+    document.getElementById("status").textContent = failed.length
+      ? "Group created; could not add: " + failed.join(", ")
+      : "Group created: " + group.name;
+  } catch (error) {
+    document.getElementById("status").textContent = error.message;
+  }
+}
+
+async function addGroupMember() {
+  if (current.indexOf("g_") !== 0) {
+    document.getElementById("status").textContent = "Select a group first";
+    return;
+  }
+  var name = prompt("Enter the registered username to add:");
+  if (!name || name.trim() === "") return;
+  try {
+    await apiRequest("/groups/members", "POST", { group_id: current, username: name.trim() });
+    document.getElementById("status").textContent = name.trim() + " added to the group";
+    await loadGroups();
+  } catch (error) {
+    document.getElementById("status").textContent = error.message;
+  }
 }
 
 function sendMessage() {
@@ -280,6 +383,7 @@ function drawTabs() {
     if (key !== me && key !== "" && keys.indexOf(key) === -1) keys.push(key);
   }
   for (var i = 0; i < onlineUsers.length; i++) add(onlineUsers[i]);
+  for (var g = 0; g < groupList.length; g++) add(groupList[g].group_id);
   for (var j = 0; j < order.length; j++) add(chatKeyOf(messages[order[j]]));
   for (var name in extraChats) add(name);
 
@@ -287,7 +391,7 @@ function drawTabs() {
 
   keys.forEach(function (key) {
     var b = document.createElement("button");
-    var label = (key.indexOf("g_") === 0) ? "# " + key
+    var label = (key.indexOf("g_") === 0) ? "# " + (groupNames[key] || key)
               : (onlineUsers.indexOf(key) !== -1 ? "● " : "○ ") + key;
     var count = unread[key] || 0;
     b.textContent = label + (count > 0 ? " (" + count + ")" : "");

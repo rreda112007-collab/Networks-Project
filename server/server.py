@@ -4,6 +4,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import secrets
 import sys
 import time
 from urllib.parse import urlparse, parse_qs
@@ -19,6 +20,7 @@ GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 clients = set()
 sessions = {}
 user_protocol = {}
+auth_tokens = {}
 message_times = []
 total_messages = 0
 
@@ -138,6 +140,128 @@ async def send_metrics(writer):
     await writer.drain()
 
 
+async def send_http(writer, status, payload=None):
+    reasons = {
+        200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request",
+        401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+        405: "Method Not Allowed", 409: "Conflict",
+    }
+    body = b"" if payload is None else json.dumps(payload).encode("utf-8")
+    header = f"HTTP/1.1 {status} {reasons.get(status, 'Error')}\r\n"
+    header += "Content-Type: application/json; charset=utf-8\r\n"
+    header += "Access-Control-Allow-Origin: *\r\n"
+    header += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    header += "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+    header += f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+    writer.write(header.encode("ascii") + body)
+    await writer.drain()
+
+
+async def read_json_body(reader, headers):
+    try:
+        length = int(headers.get("content-length", "0"))
+        if length < 0 or length > 65536:
+            raise ValueError
+        body = await reader.readexactly(length) if length else b"{}"
+        value = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError, asyncio.IncompleteReadError) as error:
+        raise ValueError("Request body must be valid JSON") from error
+    if not isinstance(value, dict):
+        raise ValueError("Request body must be a JSON object")
+    return value
+
+
+def authenticated_user(headers):
+    authorization = headers.get("authorization", "")
+    if not authorization.startswith("Bearer "):
+        return None
+    return auth_tokens.get(authorization[7:])
+
+
+async def handle_api(reader, writer, method, path, headers):
+    if method == "OPTIONS":
+        await send_http(writer, 204)
+        return True
+
+    if path in ("/register", "/login"):
+        if method != "POST":
+            await send_http(writer, 405, {"error": "Use POST for this request"})
+            return True
+        try:
+            body = await read_json_body(reader, headers)
+        except ValueError as error:
+            await send_http(writer, 400, {"error": str(error)})
+            return True
+        username = body.get("username")
+        password = body.get("password")
+        if not isinstance(username, str) or not isinstance(password, str) or not username.strip() or not password:
+            await send_http(writer, 400, {"error": "Enter a username and password"})
+            return True
+        username = username.strip()
+        if path == "/register":
+            created = await asyncio.to_thread(db.register_user, username, password)
+            if not created:
+                await send_http(writer, 409, {"error": "That username is unavailable"})
+                return True
+        else:
+            valid = await asyncio.to_thread(db.verify_user, username, password)
+            if not valid:
+                await send_http(writer, 401, {"error": "Username or password is incorrect"})
+                return True
+        token = secrets.token_urlsafe(32)
+        auth_tokens[token] = username
+        await send_http(writer, 200, {"username": username, "token": token})
+        return True
+
+    if path == "/groups" or path == "/groups/members":
+        username = authenticated_user(headers)
+        if username is None:
+            await send_http(writer, 401, {"error": "Please log in first"})
+            return True
+        if path == "/groups" and method == "GET":
+            groups = await asyncio.to_thread(db.get_user_groups, username)
+            await send_http(writer, 200, {"groups": groups})
+            return True
+        if method != "POST":
+            await send_http(writer, 405, {"error": "Use POST for this request"})
+            return True
+        try:
+            body = await read_json_body(reader, headers)
+        except ValueError as error:
+            await send_http(writer, 400, {"error": str(error)})
+            return True
+        if path == "/groups":
+            name = body.get("name")
+            if not isinstance(name, str) or not name.strip():
+                await send_http(writer, 400, {"error": "Enter a group name"})
+                return True
+            group_id = await asyncio.to_thread(db.create_group, name.strip(), username)
+            if group_id is None:
+                await send_http(writer, 409, {"error": "That group name is already in use"})
+                return True
+            await send_http(writer, 201, {"group": {"group_id": group_id, "name": name.strip()}})
+            return True
+
+        group_id = body.get("group_id")
+        member = body.get("username")
+        if not isinstance(group_id, str) or not isinstance(member, str) or not member.strip():
+            await send_http(writer, 400, {"error": "Choose a group and enter a username"})
+            return True
+        members = await asyncio.to_thread(db.get_group_members, group_id)
+        if username not in members:
+            await send_http(writer, 403, {"error": "Only a group member can add people"})
+            return True
+        added = await asyncio.to_thread(db.add_member, group_id, member.strip())
+        if not added and member.strip() not in members:
+            exists = await asyncio.to_thread(db.user_exists, member.strip())
+            await send_http(writer, 404, {"error": "Username or group was not found" if exists else "That person must register first"})
+            return True
+        await send_http(writer, 200, {"added": added, "username": member.strip()})
+        return True
+
+    return False
+
+
 async def handle(reader, writer):
     user = None
     try:
@@ -151,15 +275,24 @@ async def handle(reader, writer):
                 key, value = line.split(": ", 1)
                 headers[key.lower()] = value
 
-        if url.path == "/metrics":
+        method = lines[0].split(" ", 1)[0]
+        if url.path == "/metrics" and method == "GET":
             await send_metrics(writer)
+            return
+
+        if await handle_api(reader, writer, method, url.path, headers):
             return
 
         name = query.get("user", [""])[0]
         protocol = query.get("protocol", ["json"])[0]
+        token = query.get("token", [""])[0]
 
         if "sec-websocket-key" not in headers or name == "" or protocol not in protocols.SUPPORTED_PROTOCOLS:
-            writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+        if auth_tokens.get(token) != name:
+            writer.write(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return
 
