@@ -24,8 +24,9 @@
   .info { font-size: 11px; color: #666; }
   .hint { color: #888; text-align: center; margin-top: 30px; }
   #bar { display: flex; padding: 6px; background: #ddd; }
-  #bar input { flex: 1; padding: 10px; font-size: 16px; min-width: 0; }
+  #bar textarea { flex: 1; padding: 10px; font-size: 16px; min-width: 0; min-height: 44px; max-height: 120px; resize: vertical; font-family: inherit; }
   #bar button { padding: 10px 14px; font-size: 16px; }
+  .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; }
   .error { color: red; }
 </style>
 </head>
@@ -57,7 +58,7 @@
   </div>
   <div id="log"></div>
   <div id="bar">
-    <input id="text" placeholder="Type a message..." onkeydown="if(event.key==='Enter') sendMessage()">
+    <textarea id="text" rows="2" placeholder="Type a message... Enter makes a new line" onkeydown="if(event.key==='Enter' && (event.ctrlKey || event.metaKey)){event.preventDefault(); sendMessage()}"></textarea>
     <button onclick="sendMessage()">Send</button>
   </div>
 </div>
@@ -355,8 +356,8 @@ async function addGroupMember() {
 
 function sendMessage() {
   var box = document.getElementById("text");
-  var text = box.value.trim();
-  if (text === "" || current === "") return;
+  var text = box.value;
+  if (text.trim() === "" || current === "") return;
 
   var m = makeMsg("message", { recipient: current, text: text });
   messages[m.message_id] = { id: m.message_id, from: me, to: current, text: text,
@@ -425,6 +426,7 @@ function drawLog() {
     var mark = (m.from === me) ? (m.sent ? " ✓" : " ⏳") : "";
     info.textContent = m.from + " " + showTime(m.time) + mark;
     var body = document.createElement("div");
+    body.className = "body";
     body.textContent = m.text;
     div.appendChild(info);
     div.appendChild(body);
