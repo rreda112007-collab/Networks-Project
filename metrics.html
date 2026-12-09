@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Messaging Server Metrics</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; color: #17212b; background: #f2f5f8; }
+    body { margin: 0; padding: 24px; }
+    main { max-width: 900px; margin: 0 auto; }
+    h1 { font-size: 1.6rem; margin: 0 0 6px; }
+    #status { color: #526170; margin: 0 0 20px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
+    .card { background: white; border: 1px solid #d9e1e8; border-radius: 12px; padding: 18px; }
+    .label { color: #526170; font-size: .95rem; }
+    .value { font-size: 2rem; font-weight: 700; margin-top: 8px; }
+    h2 { font-size: 1.1rem; margin: 24px 0 8px; }
+    #users { background: white; border: 1px solid #d9e1e8; border-radius: 12px; padding: 14px; min-height: 24px; overflow-wrap: anywhere; }
+    .ok { color: #087443 !important; }
+    .error { color: #b42318 !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Messaging Server Metrics</h1>
+    <p id="status" aria-live="polite">Connecting to the server...</p>
+    <section class="cards" aria-label="Live server metrics">
+      <div class="card"><div class="label">Active connections</div><div class="value" id="connections">-</div></div>
+      <div class="card"><div class="label">Total stored messages</div><div class="value" id="messages">-</div></div>
+      <div class="card"><div class="label">Messages per second (10-second window)</div><div class="value" id="rate">-</div></div>
+    </section>
+    <h2>Online users</h2>
+    <div id="users">Waiting for the first update...</div>
+  </main>
+  <script>
+    const statusLine = document.getElementById("status");
+    async function refreshMetrics() {
+      try {
+        const response = await fetch("http://" + location.hostname + ":8080/metrics", { cache: "no-store" });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        const data = await response.json();
+        document.getElementById("connections").textContent = data.active_connections ?? 0;
+        document.getElementById("messages").textContent = data.total_messages ?? 0;
+        document.getElementById("rate").textContent = Number(data.messages_per_second ?? 0).toFixed(2);
+        const users = data.online_users || [];
+        document.getElementById("users").textContent = users.length ? users.join(", ") : "No users online";
+        statusLine.textContent = "Live; updated " + new Date().toLocaleTimeString();
+        statusLine.className = "ok";
+      } catch (error) {
+        statusLine.textContent = "Can't reach the metrics endpoint. Check that the chat server is running on port 8080.";
+        statusLine.className = "error";
+      }
+    }
+    refreshMetrics();
+    setInterval(refreshMetrics, 1000);
+  </script>
+</body>
+</html>
