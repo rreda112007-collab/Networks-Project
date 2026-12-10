@@ -44,3 +44,7 @@ Open `http://LAPTOP-IP:8080/metrics` to see the current metrics as JSON. The web
 ## Useful checks
 
 Run protocol tests from this folder with `python -m unittest -v test_protocols`. Run database tests with `pytest tests/test_db.py -v`. The server integration script in `tests/test_server.py` requires the server to be running first; run it with `python tests/test_server.py`.
+
+## Project report
+
+[Open the project report (PDF)](CSEN503_Messaging_Project_Report.pdf)
