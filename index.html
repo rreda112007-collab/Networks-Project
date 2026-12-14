@@ -69,7 +69,6 @@ var SERVER_PORT = 8080;
 var ws = null;
 var me = "";
 var token = "";
-var savedPassword = "";
 var protocol = "json";
 var wantConnection = false;
 var listTimer = null;
@@ -87,8 +86,6 @@ var onlineUsers = [];
 var extraChats = {};
 var groupList = [];
 var groupNames = {};
-var knownGroups = {};
-var firstGroupLoad = true;
 
 function newId() {
   var bytes = new Uint8Array(16);
@@ -196,7 +193,6 @@ async function authenticate(action) {
       password: password
     });
     token = result.token;
-    savedPassword = password;
   } catch (error) {
     errorBox.textContent = error.message;
     return;
@@ -207,27 +203,10 @@ async function authenticate(action) {
   openSocket();
 }
 
-async function reconnect() {
-  if (!wantConnection) return;
-  try {
-    var result = await apiRequest("/login", "POST", { username: me, password: savedPassword });
-    token = result.token;
-  } catch (error) {
-    document.getElementById("status").textContent = "Disconnected - reconnecting...";
-    setTimeout(reconnect, 2000);
-    return;
-  }
-  openSocket();
-}
-
-window.addEventListener("online", function () {
-  if (wantConnection) reconnect();
-});
-
 function openSocket() {
   var mySocket = new WebSocket("ws://" + serverHost() + "/ws?user=" +
                                encodeURIComponent(me) + "&protocol=" + protocol +
-                               "&token=" + secret~+removed(secret~+removed));
+                               "&token=" + encodeURIComponent(token));
   ws = mySocket;
 
   mySocket.onopen = function () {
@@ -247,7 +226,7 @@ function openSocket() {
   mySocket.onclose = function () {
     if (mySocket !== ws || !wantConnection) return;
     document.getElementById("status").textContent = "Disconnected - reconnecting...";
-    setTimeout(reconnect, 2000);
+    setTimeout(openSocket, 2000);
   };
 }
 
@@ -312,17 +291,9 @@ async function loadGroups() {
     for (var i = 0; i < groupList.length; i++) {
       groupNames[groupList[i].group_id] = groupList[i].name;
     }
-    var gotNewGroup = false;
-    for (var k = 0; k < groupList.length; k++) {
-      if (!knownGroups[groupList[k].group_id]) {
-        knownGroups[groupList[k].group_id] = true;
-        gotNewGroup = true;
-      }
-    }
-    if (gotNewGroup && !firstGroupLoad) sendWire(makeMsg("sync_request", { after_id: "" }));
-    firstGroupLoad = false;
     drawTabs();
   } catch (error) {
+    // A brief network interruption is handled by the socket reconnecting.
   }
 }
 
